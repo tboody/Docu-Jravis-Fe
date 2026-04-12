@@ -148,4 +148,5 @@ export interface AnalysisRequest {
   mode: AnalysisMode;
   options?: AnalysisOptions;
   api_key?: string;
+  github_token?: string;
 }

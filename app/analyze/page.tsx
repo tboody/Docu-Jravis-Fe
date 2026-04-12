@@ -14,12 +14,14 @@ import {
   Network,
   PenLine,
   RefreshCw,
+  Settings,
   ShieldAlert,
   Terminal,
 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { TerminalStream } from "@/components/ui/TerminalStream";
 import { startAnalysis, streamJobProgress } from "@/lib/api";
+import { loadSettings } from "@/app/settings/page";
 import type { AnalysisMode, ProgressEvent } from "@/types/analysis";
 
 const MODE_META: Record<
@@ -130,6 +132,17 @@ function AnalyzePageInner() {
   // Docs extra fields
   const [customPrompt, setCustomPrompt] = useState("");
 
+  // GitHub token (optional, for private repos)
+  const [githubToken, setGithubToken] = useState("");
+  const [showToken, setShowToken] = useState(false);
+
+  // Load saved settings on mount (pre-fill repo URL + token)
+  useEffect(() => {
+    const s = loadSettings();
+    if (s.githubToken) setGithubToken(s.githubToken);
+    if (!params.get("repo_url") && s.defaultRepoUrl) setRepoUrl(s.defaultRepoUrl);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Job state
   const [jobId, setJobId] = useState<string | null>(null);
   const [logLines, setLogLines] = useState<string[]>([]);
@@ -211,10 +224,16 @@ function AnalyzePageInner() {
         options.docs_topics = target;
       }
 
+      // Save token to sessionStorage so the results page can pre-fill Push to GitHub
+      if (githubToken.trim()) {
+        sessionStorage.setItem("cfa_github_token", githubToken.trim());
+      }
+
       const job = await startAnalysis({
         repo_url: repoUrl.trim(),
         mode,
         options,
+        ...(githubToken.trim() ? { github_token: githubToken.trim() } : {}),
       });
 
       setJobId(job.job_id);
@@ -249,15 +268,24 @@ function AnalyzePageInner() {
             <Terminal className="w-4 h-4 text-[#8b5cf6]" />
             <span className="font-semibold text-white">CodeFlowAI</span>
           </button>
-          <div
-            className="text-xs font-mono px-2.5 py-1 rounded-full"
-            style={{
-              background: `${meta.color}15`,
-              color: meta.color,
-              border: `1px solid ${meta.color}25`,
-            }}
-          >
-            {meta.label}
+          <div className="flex items-center gap-3">
+            <div
+              className="text-xs font-mono px-2.5 py-1 rounded-full"
+              style={{
+                background: `${meta.color}15`,
+                color: meta.color,
+                border: `1px solid ${meta.color}25`,
+              }}
+            >
+              {meta.label}
+            </div>
+            <button
+              onClick={() => router.push("/settings")}
+              className="text-gray-500 hover:text-white transition-colors"
+              title="Settings"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
           </div>
         </div>
       </nav>
@@ -319,6 +347,27 @@ function AnalyzePageInner() {
                 className="input"
               />
             </Field>
+
+            {/* GitHub Token (optional, for private repos) */}
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() => setShowToken((v) => !v)}
+                className="text-xs text-gray-500 hover:text-gray-300 transition-colors flex items-center gap-1"
+              >
+                <span>{showToken ? "▾" : "▸"}</span>
+                Private repo? Add GitHub token
+              </button>
+              {showToken && (
+                <input
+                  type="password"
+                  placeholder="ghp_xxxxxxxxxxxxxxxxxxxx"
+                  value={githubToken}
+                  onChange={(e) => setGithubToken(e.target.value)}
+                  className="input"
+                />
+              )}
+            </div>
 
             {/* Primary target field */}
             <Field label={meta.targetLabel} help={meta.targetHelp}>

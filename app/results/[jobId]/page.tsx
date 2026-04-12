@@ -55,6 +55,12 @@ export default function ResultsPage({ params }: { params: Promise<{ jobId: strin
   const [showPushModal, setShowPushModal] = useState(false);
   const [githubToken, setGithubToken] = useState("");
   const [isPushing, setIsPushing] = useState(false);
+
+  // Pre-fill token from sessionStorage (set on analyze page)
+  useEffect(() => {
+    const saved = sessionStorage.getItem("cfa_github_token");
+    if (saved) setGithubToken(saved);
+  }, []);
   const [pushError, setPushError] = useState<string | null>(null);
   const [pushSuccess, setPushSuccess] = useState<string | null>(null);
 
