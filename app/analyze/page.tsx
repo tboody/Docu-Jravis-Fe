@@ -131,6 +131,7 @@ function AnalyzePageInner() {
 
   // Docs extra fields
   const [customPrompt, setCustomPrompt] = useState("");
+  const [docsFolder, setDocsFolder] = useState("documentation");
 
   // GitHub token (optional, for private repos)
   const [githubToken, setGithubToken] = useState("");
@@ -186,6 +187,7 @@ function AnalyzePageInner() {
     setTarget(MODE_DEFAULT_TARGET[mode]);
     setQuestion(mode === "explain" ? "What changed in this commit and why?" : "");
     setCustomPrompt("");
+    setDocsFolder("documentation");
     setFromDate("1 month ago");
     setToDate("today");
   }, [mode]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -219,9 +221,11 @@ function AnalyzePageInner() {
       if (mode === "update_docs") {
         options.docs_files = target;
         if (customPrompt.trim()) options.custom_prompt = customPrompt.trim();
+        options.docs_folder = docsFolder.trim() || "documentation";
       }
       if (mode === "write_docs") {
         options.docs_topics = target;
+        options.docs_folder = docsFolder.trim() || "documentation";
       }
 
       // Save token to sessionStorage so the results page can pre-fill Push to GitHub
@@ -426,6 +430,21 @@ function AnalyzePageInner() {
                   onChange={(e) => setCustomPrompt(e.target.value)}
                   className="input resize-none"
                   rows={3}
+                />
+              </Field>
+            )}
+
+            {/* Docs folder field (update_docs + write_docs) */}
+            {(mode === "update_docs" || mode === "write_docs") && (
+              <Field
+                label="Docs Folder"
+                help="Folder inside the repo where documentation lives (e.g. docs, documentation, wiki)"
+              >
+                <input
+                  placeholder="documentation"
+                  value={docsFolder}
+                  onChange={(e) => setDocsFolder(e.target.value)}
+                  className="input"
                 />
               </Field>
             )}

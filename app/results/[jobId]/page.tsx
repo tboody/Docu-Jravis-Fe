@@ -9,6 +9,7 @@ import { SecurityResults } from "@/components/results/SecurityResults";
 import { ImpactResults } from "@/components/results/ImpactResults";
 import { WhyResults } from "@/components/results/WhyResults";
 import { ExplainResults } from "@/components/results/ExplainResults";
+import { DebugResults } from "@/components/results/DebugResults";
 import { RawResults } from "@/components/results/RawResults";
 import { getJob, pushReport } from "@/lib/api";
 import { jobToMarkdown } from "@/lib/markdown";
@@ -86,15 +87,23 @@ export default function ResultsPage({ params }: { params: Promise<{ jobId: strin
   const handleDownload = () => {
     if (!job?.result) return;
     const r = job.result as unknown as Record<string, unknown>;
+    let htmlContent: string | undefined;
     if (r.raw_html) {
-      const blob = new Blob([r.raw_html as string], { type: "text/html" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `codeflowai-${job.mode}-report.html`;
-      a.click();
-      URL.revokeObjectURL(url);
+      htmlContent = r.raw_html as string;
+    } else if (r.output && (job.mode === "debug" || job.mode === "explain")) {
+      const modeTitle = job.mode.replace("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
+      const escaped = (r.output as string).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const accent = job.mode === "debug" ? "#f59e0b" : "#00d26a";
+      htmlContent = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>CodeFlowAI \u2014 ${modeTitle} Report</title><style>body{background:#0a0a0a;color:#e5e7eb;font-family:'Fira Mono',monospace;padding:2.5rem;line-height:1.8;max-width:900px;margin:0 auto}h1{color:${accent};margin-bottom:1.5rem;font-size:1.4rem}pre{white-space:pre-wrap;word-break:break-word;font-size:.85rem}</style></head><body><h1>${modeTitle} Report</h1><pre>${escaped}</pre></body></html>`;
     }
+    if (!htmlContent) return;
+    const blob = new Blob([htmlContent], { type: "text/html" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `codeflowai-${job.mode}-report.html`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleExportMarkdown = () => {
@@ -149,7 +158,169 @@ export default function ResultsPage({ params }: { params: Promise<{ jobId: strin
   }
 
   const rawHtml = (job.result as unknown as Record<string, unknown>)?.raw_html as string | undefined;
-  const hasStructured = job.result && job.mode !== "debug" && !(job.result as unknown as Record<string,unknown>).output;
+  const rawOutput = (job.result as unknown as Record<string, unknown>)?.output as string | undefined;
+
+  // For debug/explain, generate a clean HTML report from the AI answer (strips terminal noise)
+  const generatedHtml = (job.mode === "debug" || job.mode === "explain") && rawOutput
+    ? (() => {
+        const isDebug = job.mode === "debug";
+        const modeTitle = isDebug ? "Debug Analysis" : "Commit Explanation";
+        const accent = isDebug ? "#f59e0b" : "#00d26a";
+
+        // ── Shared helpers ────────────────────────────────────────────────────
+        interface HtmlSection { title: string; body: string; }
+        const renderBody = (text: string): string => {
+          const lines = text.split("\n");
+          let html = "";
+          let inUl = false, inOl = false;
+          const flushList = () => {
+            if (inUl) { html += "</ul>"; inUl = false; }
+            if (inOl) { html += "</ol>"; inOl = false; }
+          };
+          const escape = (s: string) => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+          const inline = (s: string) => escape(s)
+            .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+            .replace(/`(.+?)`/g, "<code>$1</code>");
+          for (const raw of lines) {
+            const ul = raw.match(/^[-*]\s+(.*)/);
+            const ol = raw.match(/^\d+\.\s+(.*)/);
+            if (ul) { if (inOl) { html += "</ol>"; inOl = false; } if (!inUl) { html += "<ul>"; inUl = true; } html += `<li>${inline(ul[1])}</li>`; }
+            else if (ol) { if (inUl) { html += "</ul>"; inUl = false; } if (!inOl) { html += "<ol>"; inOl = true; } html += `<li>${inline(ol[1])}</li>`; }
+            else { flushList(); if (raw.trim()) html += `<p>${inline(raw)}</p>`; }
+          }
+          flushList();
+          return html;
+        };
+        const sectionCard = (title: string, body: string) => `
+          <div class="section">
+            <h2>${title.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")}</h2>
+            ${renderBody(body)}
+          </div>`;
+        const kvRow = (label: string, value: string) => value
+          ? `<div class="kv"><span class="kv-label">${label}</span><span class="kv-value">${value.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")}</span></div>`
+          : "";
+
+        let bodyHtml = "";
+        let metaHtml = "";
+
+        // ── DEBUG: parse structured TUI output ────────────────────────────────
+        if (isDebug) {
+          const lines = rawOutput.split("\n");
+          const kv: Record<string, string> = {};
+          for (const line of lines) {
+            const m = line.match(/^\s{1,4}(Commit Hash|Author|Date|Message|Confidence)\s{2,}(.+)$/i);
+            if (m) kv[m[1].trim().toLowerCase().replace(" ", "_")] = m[2].trim();
+          }
+          let explanation = "";
+          let inExp = false;
+          for (const line of lines) {
+            if (/^\s*(EXPLANATION|Explanation)\s*$/.test(line)) { inExp = true; continue; }
+            if (inExp) {
+              if (/^[\s─═━]+$/.test(line) || /To view the commit/i.test(line)) break;
+              explanation += line.replace(/^    /, "") + "\n";
+            }
+          }
+          explanation = explanation.trim();
+
+          // Fallback if no structured data found
+          if (!kv["commit_hash"] && !explanation) {
+            const NOISE = /^(remote:|Cloning|Resolving|Counting|Compressing|Receiving|Total |delta|From |HEAD|Removing|Already|Checking|Unpacking|auto-packing|Analyzing commits|Analyzed:|Date range|Bug:|Fetching|Loading|Initializing|DEBUG ANALYSIS|─|═|━|To view|✓|✗|╔|╚|║)/i;
+            explanation = lines.filter((l) => !NOISE.test(l.trim()) && l.trim() !== "").join("\n").trim();
+          }
+
+          const isLikely = /✓.*[Ll]ikely|[Ll]ikely bug.*identified/i.test(rawOutput);
+          const isNotFound = /✗.*[Cc]ould not|[Cc]ould not definitively/i.test(rawOutput);
+          const statusBadge = isLikely
+            ? `<div class="status ok">✓ Likely bug-causing commit identified</div>`
+            : isNotFound
+            ? `<div class="status fail">✗ Could not definitively identify the commit</div>`
+            : "";
+
+          if (kv["commit_hash"] || kv["author"] || kv["date"] || kv["message"]) {
+            metaHtml = `<div class="section">
+              <h2>Commit Details</h2>
+              ${kvRow("Hash", kv["commit_hash"] ?? "")}
+              ${kvRow("Author", kv["author"] ?? "")}
+              ${kvRow("Date", kv["date"] ?? "")}
+              ${kvRow("Message", kv["message"] ?? "")}
+              ${kvRow("Confidence", kv["confidence"] ?? "")}
+            </div>`;
+          }
+          bodyHtml = statusBadge + metaHtml + (explanation ? sectionCard("Explanation", explanation) : "");
+
+        // ── EXPLAIN: extract <answer> block ───────────────────────────────────
+        } else {
+          const answerMatch = rawOutput.match(/<answer>([\s\S]*?)<\/answer>/i);
+          const analysisMatch = rawOutput.match(/<analysis>([\s\S]*?)<\/analysis>/i);
+          const NOISE = /^(remote:|Cloning|Resolving|Counting|Compressing|Receiving|Total |delta|From |HEAD|✓|✗|Removing|Already|Checking|Unpacking|auto-packing|Loading|Fetching|Initializing|>|╔|╚|║|\d+[a-f]{6,}|Successfully cloned|Local path)/;
+          const cleanFallback = rawOutput.split("\n").filter((l) => !NOISE.test(l.trim()) && l.trim() !== "").join("\n").trim();
+          const content = (answerMatch?.[1] ?? analysisMatch?.[1] ?? cleanFallback).trim();
+
+          const sections: HtmlSection[] = [];
+          let cur: HtmlSection | null = null;
+          const flush = () => { if (cur?.body.trim()) sections.push({ ...cur, body: cur.body.trim() }); };
+          for (const line of content.split("\n")) {
+            const h = line.match(/^#{1,3}\s+(.+)/);
+            if (h) { flush(); cur = { title: h[1].trim(), body: "" }; }
+            else if (cur) cur.body += line + "\n";
+            else if (line.trim()) cur = { title: "Overview", body: line + "\n" };
+          }
+          flush();
+
+          const hashMatch = rawOutput.match(/\b([0-9a-f]{40})\b/);
+          const shortHash = hashMatch ? hashMatch[1].slice(0, 7) : null;
+          if (shortHash) metaHtml = `<p class="hash">Commit ${shortHash}</p>`;
+
+          bodyHtml = metaHtml + (sections.length
+            ? sections.map((s) => sectionCard(s.title, s.body)).join("")
+            : sectionCard("AI Analysis", content));
+        }
+
+        return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>CodeFlowAI — ${modeTitle}</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#0a0a0a;color:#e5e7eb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:3rem 2rem;line-height:1.75;max-width:860px;margin:0 auto}
+  header{display:flex;align-items:center;gap:1rem;margin-bottom:2.5rem;padding-bottom:1.5rem;border-bottom:1px solid #1e1e1e}
+  .icon{width:48px;height:48px;border-radius:10px;background:${accent}18;display:flex;align-items:center;justify-content:center;font-size:1.4rem;flex-shrink:0}
+  header h1{font-size:1.25rem;font-weight:700;color:#fff}
+  .badge{display:inline-block;padding:.2rem .7rem;border-radius:999px;font-size:.7rem;font-weight:600;background:${accent}20;color:${accent};border:1px solid ${accent}40;margin-left:auto}
+  .hash{font-size:.75rem;color:#6b7280;font-family:monospace;margin-bottom:1.25rem}
+  .status{display:flex;align-items:center;gap:.5rem;font-size:.875rem;font-weight:600;padding:.75rem 1rem;border-radius:8px;margin-bottom:1.25rem}
+  .status.ok{background:#00d26a18;color:#00d26a;border:1px solid #00d26a30}
+  .status.fail{background:#f4425018;color:#f44250;border:1px solid #f4425030}
+  .section{background:#111;border:1px solid #1e1e1e;border-radius:12px;padding:1.5rem 1.75rem;margin-bottom:1.25rem}
+  .section h2{font-size:.7rem;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:${accent};margin-bottom:1rem}
+  p{font-size:.9rem;color:#d1d5db;margin-bottom:.6rem}
+  ul,ol{padding-left:1.4rem;font-size:.9rem;color:#d1d5db;margin-bottom:.6rem}
+  li{margin-bottom:.3rem}
+  strong{color:#fff;font-weight:600}
+  code{font-family:monospace;font-size:.8rem;background:${accent}15;color:${accent};padding:.1rem .35rem;border-radius:4px}
+  .kv{display:flex;gap:1rem;padding:.4rem 0;border-bottom:1px solid #1a1a1a;font-size:.875rem}
+  .kv:last-child{border-bottom:none}
+  .kv-label{color:#6b7280;width:120px;flex-shrink:0}
+  .kv-value{color:#e5e7eb;font-family:monospace;word-break:break-all}
+  footer{margin-top:2.5rem;padding-top:1.5rem;border-top:1px solid #1e1e1e;font-size:.75rem;color:#4b5563;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <div class="icon">${isDebug ? "🐛" : "💡"}</div>
+  <div><h1>${modeTitle} Report</h1></div>
+  <span class="badge">${isDebug ? "Analyzed" : "Explained"}</span>
+</header>
+${bodyHtml}
+<footer>Generated by CodeFlowAI · ${new Date().toLocaleDateString()}</footer>
+</body>
+</html>`;
+      })()
+    : undefined;
+
+  const displayHtml = rawHtml ?? generatedHtml;
+  const hasStructured = !!(job.result && job.mode !== "update_docs" && job.mode !== "write_docs");
 
   return (
     <main className="min-h-screen bg-[#0a0a0a] text-white">
@@ -186,7 +357,7 @@ export default function ResultsPage({ params }: { params: Promise<{ jobId: strin
                 Export .md
               </Button>
             )}
-            {rawHtml && (
+            {!!(rawHtml || generatedHtml) && (
               <Button
                 variant="secondary"
                 size="sm"
@@ -196,7 +367,7 @@ export default function ResultsPage({ params }: { params: Promise<{ jobId: strin
                 Download HTML
               </Button>
             )}
-            {job?.result && job.mode !== "write_docs" && job.status === "completed" && (
+            {job?.result && !([ "write_docs", "debug", "explain"] as string[]).includes(job.mode) && job.status === "completed" && (
               <Button
                 size="sm"
                 onClick={() => { setPushSuccess(null); setPushError(null); setShowPushModal(true); }}
@@ -230,7 +401,7 @@ export default function ResultsPage({ params }: { params: Promise<{ jobId: strin
         )}
 
         {/* Tab switcher (when both structured + HTML are available) */}
-        {hasStructured && rawHtml && (
+        {hasStructured && displayHtml && (
           <div className="flex items-center gap-1 border-b border-[#1e1e1e]">
             {(["results", "html"] as const).map((tab) => (
               <button
@@ -242,7 +413,7 @@ export default function ResultsPage({ params }: { params: Promise<{ jobId: strin
                     : "border-transparent text-gray-500 hover:text-gray-300"
                 }`}
               >
-                {tab === "html" ? "Raw HTML Report" : "Structured Results"}
+                {tab === "html" ? (job.mode === "debug" || job.mode === "explain" ? "Generated HTML" : "Raw HTML Report") : "Structured Results"}
               </button>
             ))}
           </div>
@@ -256,13 +427,13 @@ export default function ResultsPage({ params }: { params: Promise<{ jobId: strin
           transition={{ duration: 0.3 }}
         >
           {job.status === "completed" && job.result ? (
-            activeTab === "html" && rawHtml ? (
+            activeTab === "html" && displayHtml ? (
               <div
                 className="rounded-xl border border-[#1e1e1e] overflow-hidden"
                 style={{ height: "80vh" }}
               >
                 <iframe
-                  srcDoc={rawHtml}
+                  srcDoc={displayHtml}
                   className="w-full h-full bg-[#282c34]"
                   title="HTML Report"
                   sandbox="allow-same-origin"
@@ -276,6 +447,8 @@ export default function ResultsPage({ params }: { params: Promise<{ jobId: strin
               <WhyResults result={job.result as WhyResult} />
             ) : job.mode === "explain" ? (
               <ExplainResults result={job.result as ExplainResult} />
+            ) : job.mode === "debug" ? (
+              <DebugResults result={job.result as RawTextResult} />
             ) : (
               <RawResults result={job.result as RawTextResult} mode={job.mode} />
             )
